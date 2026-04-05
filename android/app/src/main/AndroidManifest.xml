@@ -1,4 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+..
+
+    <!-- Add camera permission here -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Add microphone permission for video recording -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <application
         android:label="camera_app"
         android:name="${applicationName}"
