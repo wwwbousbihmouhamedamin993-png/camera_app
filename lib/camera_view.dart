@@ -1,16 +1,18 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_pose_detection/flutter_pose_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 // ============================================================================
-// CAMERA VIEW SCREEN
-// A simple camera app that demonstrates:
+// CAMERA VIEW SCREEN WITH POSE DETECTION
+// A camera app that demonstrates:
 // - Permission handling
 // - Camera initialization
-// - Live preview
+// - Live pose detection (face detection not applicable - pose only)
 // - Photo capture
-// - Image review
+// - Video recording
 // ============================================================================
 
 class CameraView extends StatefulWidget {
@@ -35,6 +37,11 @@ class _CameraViewState extends State<CameraView> {
   bool _isRecording = false; // Is video currently recording?
   XFile? _recordedVideo; // Recently recorded video file
 
+  // Pose detection variables
+  NpuPoseDetector? _detector; // Pose detector instance
+  List<Pose> _poses = []; // Detected poses
+  StreamSubscription<FrameResult>? _cameraDetectionSubscription;
+
   // ==========================================================================
   // LIFECYCLE METHODS
   // ==========================================================================
@@ -48,6 +55,8 @@ class _CameraViewState extends State<CameraView> {
   @override
   void dispose() {
     _controller?.dispose(); // Clean up camera resources
+    _cameraDetectionSubscription?.cancel(); // Stop pose detection stream
+    _detector?.dispose(); // Close pose detector
     super.dispose();
   }
 
@@ -57,14 +66,27 @@ class _CameraViewState extends State<CameraView> {
 
   /// Initialize camera with permission request
   Future<void> _initCamera() async {
-    // Request camera and microphone permissions from user
-    // Microphone is needed for video recording with audio
-    final cameraStatus = await Permission.camera.request();
-    final microphoneStatus = await Permission.microphone.request();
+    try {
+      // Check initial status BEFORE requesting
+      final cameraStatusBefore = await Permission.camera.status;
+      final micStatusBefore = await Permission.microphone.status;
 
-    if (cameraStatus.isGranted && microphoneStatus.isGranted) {
-      await _setupCamera();
-    } else {
+      // Request camera and microphone permissions (required for camera functionality)
+      final cameraStatus = await Permission.camera.request();
+
+      final microphoneStatus = await Permission.microphone.request();
+
+      // Request storage permission (optional for ML model downloads)
+      final storageStatus = await Permission.storage.request();
+
+      if (cameraStatus.isGranted && microphoneStatus.isGranted) {
+        await _setupCamera();
+      } else {
+        _handlePermissionDenied();
+      }
+    } catch (e, stackTrace) {
+      debugPrint('ERROR in _initCamera: $e');
+      debugPrint('Stack trace: $stackTrace');
       _handlePermissionDenied();
     }
   }
@@ -90,40 +112,123 @@ class _CameraViewState extends State<CameraView> {
   /// Create and initialize the camera controller
   Future<void> _initializeController() async {
     _controller = CameraController(
-      _cameras![_currentCameraIndex], // Use back camera (first in list)
-      ResolutionPreset.high, // High quality for both photos and video
-      enableAudio: true, // Enable audio for video recording
+      _cameras![_currentCameraIndex],
+      ResolutionPreset.high,
+      enableAudio: true,
     );
 
     await _controller!.initialize();
 
     if (mounted) {
-      // Check if widget is still mounted before
-      //updating state to prevent setState() on disposed widget
       setState(() {
         _isInitialized = true;
         _errorMessage = null;
       });
+
+      // Initialize pose detector after camera is ready
+      await _initializeDetector();
+
+      // Start camera detection stream
+      await _startCameraDetection();
+    }
+  }
+
+  /// Initialize the pose detector
+  Future<void> _initializeDetector() async {
+    try {
+      // Try different configurations
+      _detector = NpuPoseDetector(config: PoseDetectorConfig.realtime());
+
+      // Initialize the detector (loads ML models)
+      final mode = await _detector!.initialize();
+
+      if (mounted) {
+        setState(() {
+          // Detector ready
+        });
+      }
+    } catch (e) {
+      debugPrint('Pose detector initialization failed: $e');
+      debugPrint('Error details: ${e.toString()}');
+
+      // Try fallback configuration
+      await _tryFallbackDetector();
+    }
+  }
+
+  /// Try fallback detector configuration
+  Future<void> _tryFallbackDetector() async {
+    try {
+      // Try simpler configuration
+      _detector = NpuPoseDetector(
+        config: PoseDetectorConfig(
+          mode: DetectionMode.fast,
+          maxPoses: 1,
+          minConfidence: 0.3,
+        ),
+      );
+
+      final mode = await _detector!.initialize();
+
+      if (mounted) {
+        setState(() {
+          // Detector ready
+        });
+      }
+    } catch (e) {
+      debugPrint('Fallback detector also failed: $e');
+      _showError(
+        'Pose detection unavailable: Failed to load ML model. Check internet connection and storage permissions.',
+      );
+    }
+  }
+
+  /// Start camera detection stream
+  Future<void> _startCameraDetection() async {
+    if (_detector == null) return;
+
+    try {
+      // Cancel any existing subscription
+      await _cameraDetectionSubscription?.cancel();
+
+      // Start the built-in camera detection
+      _cameraDetectionSubscription = _detector!.startCameraDetection().listen(
+        (frameResult) {
+          if (mounted && frameResult.result.hasPoses) {
+            setState(() {
+              _poses = frameResult.result.poses;
+            });
+          } else if (mounted) {
+            setState(() {
+              _poses = [];
+            });
+          }
+        },
+        onError: (error) {
+          debugPrint('Camera detection error: $error');
+        },
+      );
+    } catch (e) {
+      debugPrint('Error starting camera detection: $e');
     }
   }
 
   /// Switch camera method
   Future<void> _switchCamera() async {
-    // Check if we have multiple cameras to switch between
     if (_cameras == null || _cameras!.length <= 1) {
       _showError('Only one camera available');
       return;
     }
 
-    // Toggle between 0 and 1 (front/back camera)
-    if (_currentCameraIndex == 0) {
-      _currentCameraIndex = 1;
-    } else {
-      _currentCameraIndex = 0;
-    }
+    // Toggle camera index
+    _currentCameraIndex = _currentCameraIndex == 0 ? 1 : 0;
 
+    // Stop current detection
+    await _cameraDetectionSubscription?.cancel();
     await _controller?.dispose();
-    await _initializeController(); // Make sure this uses _currentCameraIndex
+
+    // Reinitialize with new camera
+    await _initializeController();
   }
 
   /// Handle case when user denies camera permission
@@ -141,15 +246,13 @@ class _CameraViewState extends State<CameraView> {
   /// Take a photo using the camera
   Future<void> _takePicture() async {
     if (_controller == null || !_controller!.value.isInitialized) {
-      return; // Camera not ready
+      return;
     }
 
     try {
       final image = await _controller!.takePicture();
 
       if (mounted) {
-        // Check if widget is still mounted before
-        // updating state to prevent setState() on disposed widget
         setState(() {
           _capturedImage = image;
         });
@@ -174,7 +277,6 @@ class _CameraViewState extends State<CameraView> {
         duration: Duration(seconds: 2),
       ),
     );
-    // TODO: Add your logic to save/share the photo here
   }
 
   // ==========================================================================
@@ -182,19 +284,14 @@ class _CameraViewState extends State<CameraView> {
   // ==========================================================================
 
   /// Start recording a video
-  /// This method initializes video recording with the camera controller
   Future<void> _startVideoRecording() async {
-    // Safety check: make sure camera is ready
     if (_controller == null || !_controller!.value.isInitialized) {
       return;
     }
 
     try {
-      // Start recording
-      // The camera will record video and audio (if enabled)
       await _controller!.startVideoRecording();
 
-      // Update UI to show recording state
       if (mounted) {
         setState(() {
           _isRecording = true;
@@ -212,13 +309,12 @@ class _CameraViewState extends State<CameraView> {
     }
 
     try {
-      // Stop the recording and get the video file
       final video = await _controller!.stopVideoRecording();
 
       if (mounted) {
         setState(() {
-          _isRecording = false; // Recording stopped
-          _recordedVideo = video; // Save the video file
+          _isRecording = false;
+          _recordedVideo = video;
         });
       }
     } catch (e) {
@@ -230,7 +326,6 @@ class _CameraViewState extends State<CameraView> {
   }
 
   /// Toggle between recording and stopping
-  /// This is a convenience method for the UI button
   Future<void> _toggleRecording() async {
     if (_isRecording) {
       await _stopVideoRecording();
@@ -254,7 +349,6 @@ class _CameraViewState extends State<CameraView> {
         duration: Duration(seconds: 2),
       ),
     );
-    // TODO: Add your logic to save/share the video here
   }
 
   // ==========================================================================
@@ -274,7 +368,6 @@ class _CameraViewState extends State<CameraView> {
 
   @override
   Widget build(BuildContext context) {
-    // Build appropriate screen based on current state
     if (_hasError) return _buildErrorScreen();
     if (_permissionDenied) return _buildPermissionDeniedScreen();
     if (!_isInitialized) return _buildLoadingScreen();
@@ -341,7 +434,7 @@ class _CameraViewState extends State<CameraView> {
           children: [
             CircularProgressIndicator(),
             SizedBox(height: 16),
-            Text('Initializing camera...'),
+            Text('Initializing camera and pose detector...'),
           ],
         ),
       ),
@@ -375,7 +468,6 @@ class _CameraViewState extends State<CameraView> {
       appBar: AppBar(
         title: const Text('Review Video'),
         actions: [
-          // Add a delete button to remove the video
           IconButton(
             icon: const Icon(Icons.delete),
             onPressed: _retakeVideo,
@@ -385,9 +477,6 @@ class _CameraViewState extends State<CameraView> {
       ),
       body: Column(
         children: [
-          // Video player would go here
-          // For simplicity, we'll just show a placeholder
-          // In a real app, you'd use the video_player package
           Expanded(
             child: Center(
               child: Column(
@@ -422,11 +511,11 @@ class _CameraViewState extends State<CameraView> {
     );
   }
 
-  // ---------- Camera Preview Screen ----------
+  // ---------- Camera Preview Screen with Pose Overlay ----------
   Widget _buildCameraPreviewScreen() {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Camera'),
+        title: const Text('Camera with Pose Detection'),
         actions: [
           IconButton(
             icon: const Icon(Icons.cameraswitch),
@@ -437,12 +526,17 @@ class _CameraViewState extends State<CameraView> {
       ),
       body: Column(
         children: [
-          // Camera preview with recording indicator
+          // Camera preview with pose overlay and recording indicator
           Expanded(
             child: Stack(
               children: [
                 Center(child: CameraPreview(_controller!)),
-                // Recording indicator (red dot + timer)
+                // Pose detection overlay
+                CustomPaint(
+                  painter: PosePainter(poses: _poses),
+                  size: Size.infinite,
+                ),
+                // Recording indicator
                 if (_isRecording)
                   Positioned(
                     top: 20,
@@ -575,4 +669,86 @@ class _CameraViewState extends State<CameraView> {
   // ==========================================================================
 
   bool get _hasError => _errorMessage != null;
+}
+
+// ============================================================================
+// POSE PAINTER
+// Custom painter to draw pose landmarks on the camera preview
+// ============================================================================
+
+class PosePainter extends CustomPainter {
+  final List<Pose> poses;
+
+  PosePainter({required this.poses});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (poses.isEmpty) return;
+
+    final paint = Paint()
+      ..color = Colors.green
+      ..strokeWidth = 4.0
+      ..style = PaintingStyle.fill;
+
+    final linePaint = Paint()
+      ..color = Colors.yellow
+      ..strokeWidth = 3.0
+      ..style = PaintingStyle.stroke;
+
+    for (final pose in poses) {
+      // Draw all landmarks as circles
+      for (final landmark in pose.landmarks) {
+        final point = Offset(landmark.x.toDouble(), landmark.y.toDouble());
+        canvas.drawCircle(point, 5.0, paint);
+      }
+
+      // Draw connections between landmarks
+      _drawConnections(canvas, pose, linePaint);
+    }
+  }
+
+  /// Draw skeleton connections between pose landmarks
+  void _drawConnections(Canvas canvas, Pose pose, Paint paint) {
+    // Define pose connections (based on MediaPipe pose topology)
+    final connections = [
+      // Torso
+      (LandmarkType.leftShoulder, LandmarkType.rightShoulder),
+      (LandmarkType.leftShoulder, LandmarkType.leftHip),
+      (LandmarkType.rightShoulder, LandmarkType.rightHip),
+      (LandmarkType.leftHip, LandmarkType.rightHip),
+      // Left arm
+      (LandmarkType.leftShoulder, LandmarkType.leftElbow),
+      (LandmarkType.leftElbow, LandmarkType.leftWrist),
+      // Right arm
+      (LandmarkType.rightShoulder, LandmarkType.rightElbow),
+      (LandmarkType.rightElbow, LandmarkType.rightWrist),
+      // Left leg
+      (LandmarkType.leftHip, LandmarkType.leftKnee),
+      (LandmarkType.leftKnee, LandmarkType.leftAnkle),
+      // Right leg
+      (LandmarkType.rightHip, LandmarkType.rightKnee),
+      (LandmarkType.rightKnee, LandmarkType.rightAnkle),
+      // Face
+      (LandmarkType.leftShoulder, LandmarkType.leftEar),
+      (LandmarkType.rightShoulder, LandmarkType.rightEar),
+      (LandmarkType.leftShoulder, LandmarkType.nose),
+      (LandmarkType.rightShoulder, LandmarkType.nose),
+    ];
+
+    for (final (startType, endType) in connections) {
+      final start = pose.getLandmark(startType);
+      final end = pose.getLandmark(endType);
+
+      if (start != null && end != null) {
+        final startPoint = Offset(start.x.toDouble(), start.y.toDouble());
+        final endPoint = Offset(end.x.toDouble(), end.y.toDouble());
+        canvas.drawLine(startPoint, endPoint, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(PosePainter oldDelegate) {
+    return oldDelegate.poses != poses;
+  }
 }

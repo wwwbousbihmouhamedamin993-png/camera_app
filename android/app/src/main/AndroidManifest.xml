@@ -1,10 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-..
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
 
     <!-- Add camera permission here -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Add microphone permission for video recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Add storage permissions for ML model downloads -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <application
         android:label="camera_app"
         android:name="${applicationName}"
